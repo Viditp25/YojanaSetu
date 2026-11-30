@@ -450,7 +450,7 @@ BENGALI_ROMAN_MARKERS = {"amar", "ami", "chashi", "krishak", "chhatro", "prakalp
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-GEMINI_TIMEOUT_MS = 45000
+GEMINI_TIMEOUT_MS = 15000
 
 
 def _get_gemini_model() -> str:
@@ -460,12 +460,12 @@ def _get_gemini_model() -> str:
 
 @functools.lru_cache(maxsize=4)
 def _get_gemini_client(api_key: str):
-    """Return a cached Gemini client configured with a 45-second HTTP timeout."""
+    """Return a cached Gemini client configured with a 15-second HTTP timeout."""
     from google import genai
 
     return genai.Client(
         api_key=api_key,
-        http_options={"timeout": GEMINI_TIMEOUT_MS, "retry_options": {"attempts": 2}},
+        http_options={"timeout": GEMINI_TIMEOUT_MS, "retry_options": {"attempts": 1}},
     )
 
 
@@ -1439,22 +1439,77 @@ def _downsample_wav_16k_mono(audio_bytes: bytes, target_rate: int = 16000) -> by
         return audio_bytes
 
 
+STT_LOCALE_MAP: dict[str, list[str]] = {
+    "Hindi": ["hi-IN"],
+    "Marathi": ["mr-IN"],
+    "Telugu": ["te-IN"],
+    "Tamil": ["ta-IN"],
+    "Kannada": ["kn-IN"],
+    "Bengali": ["bn-IN"],
+    "Hinglish": ["en-IN", "hi-IN"],
+    "English": ["en-IN"],
+}
+
+
+def _transcribe_with_speech_recognition(
+    wav_bytes: bytes,
+    preferred_language: str | None = None,
+) -> dict[str, Any]:
+    """Fallback transcription using SpeechRecognition Google Web Speech on 16kHz mono WAV."""
+    try:
+        import speech_recognition as sr
+
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+            audio_data = recognizer.record(source)
+
+        locales = STT_LOCALE_MAP.get(preferred_language or "", ["hi-IN", "en-IN"])
+        last_err: str | None = None
+        for lang_code in locales:
+            try:
+                text = (recognizer.recognize_google(audio_data, language=lang_code) or "").strip()
+                if text:
+                    return {
+                        "text": text,
+                        "language": detect_language(text, preferred_language),
+                        "error": None,
+                    }
+            except sr.UnknownValueError:
+                last_err = "Could not understand spoken audio."
+            except sr.RequestError as exc:
+                last_err = f"SpeechRecognition request failed: {exc}"
+        return {
+            "text": "",
+            "language": preferred_language or "Auto-detect",
+            "error": last_err or "SpeechRecognition could not transcribe audio.",
+        }
+    except Exception as exc:
+        return {
+            "text": "",
+            "language": preferred_language or "Auto-detect",
+            "error": f"SpeechRecognition fallback failed: {exc}",
+        }
+
+
 def transcribe_audio(
     audio_bytes: bytes,
     mime_type: str = "audio/wav",
     preferred_language: str | None = None,
 ) -> dict[str, Any]:
-    """Transcribe spoken audio bytes using Gemini or OpenAI when configured."""
+    """Transcribe spoken audio bytes using Gemini/OpenAI with SpeechRecognition fallback."""
     if not audio_bytes:
         return {"text": "", "language": preferred_language or "Auto-detect", "error": "Empty audio recording."}
 
     provider = get_active_provider()
     gemini_key, openai_key = _get_api_keys()
+    compact_audio = _downsample_wav_16k_mono(audio_bytes) if "wav" in mime_type.lower() else audio_bytes
     lang_note = (
         f"The speaker is likely speaking in {preferred_language}."
         if preferred_language and preferred_language != "Auto-detect"
         else "Detect the Indian language (Hindi, Marathi, Telugu, Tamil, Kannada, Bengali, Hinglish, or English)."
     )
+
+    primary_error: str | None = None
 
     if provider == "gemini" and gemini_key:
         try:
@@ -1462,39 +1517,50 @@ def transcribe_audio(
 
             client = _get_gemini_client(gemini_key)
             model_name = _get_gemini_model()
-            compact_audio = _downsample_wav_16k_mono(audio_bytes) if "wav" in mime_type.lower() else audio_bytes
             prompt = (
                 f"Transcribe this spoken user query accurately in its original script/language. "
                 f"{lang_note} Return strict JSON: {{\"text\": \"...\", \"language\": \"...\"}}."
             )
+            try:
+                gen_config = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                )
+            except Exception:
+                gen_config = types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.0,
+                )
+
             response = client.models.generate_content(
                 model=model_name,
                 contents=[
                     types.Part.from_bytes(data=compact_audio, mime_type=mime_type),
                     prompt,
                 ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.0,
-                ),
+                config=gen_config,
             )
             parsed = json.loads(_strip_json_fences(response.text or "{}"))
-            return {
-                "text": str(parsed.get("text") or "").strip(),
-                "language": str(parsed.get("language") or preferred_language or "Auto-detect"),
-                "error": None,
-            }
+            text = str(parsed.get("text") or "").strip()
+            if text:
+                return {
+                    "text": text,
+                    "language": str(parsed.get("language") or preferred_language or "Auto-detect"),
+                    "error": None,
+                }
+            primary_error = "Gemini returned empty transcription."
         except Exception as exc:
-            return {"text": "", "language": preferred_language or "Auto-detect", "error": f"Gemini transcription failed: {exc}"}
+            primary_error = f"Gemini transcription failed: {exc}"
 
-    if provider == "openai" and openai_key:
+    elif provider == "openai" and openai_key:
         try:
             from openai import OpenAI
 
             client = OpenAI(api_key=openai_key)
             ext = ".wav" if "wav" in mime_type else ".mp3"
             with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
-                tmp.write(audio_bytes)
+                tmp.write(compact_audio)
                 tmp_path = tmp.name
             try:
                 with open(tmp_path, "rb") as audio_file:
@@ -1503,20 +1569,29 @@ def transcribe_audio(
                         file=audio_file,
                     )
                 text = (transcript.text or "").strip()
-                return {
-                    "text": text,
-                    "language": detect_language(text, preferred_language),
-                    "error": None,
-                }
+                if text:
+                    return {
+                        "text": text,
+                        "language": detect_language(text, preferred_language),
+                        "error": None,
+                    }
+                primary_error = "OpenAI Whisper returned empty transcription."
             finally:
                 Path(tmp_path).unlink(missing_ok=True)
         except Exception as exc:
-            return {"text": "", "language": preferred_language or "Auto-detect", "error": f"OpenAI Whisper failed: {exc}"}
+            primary_error = f"OpenAI Whisper failed: {exc}"
+
+    # Automatic SpeechRecognition fallback on 16kHz mono WAV
+    sr_result = _transcribe_with_speech_recognition(compact_audio, preferred_language)
+    if sr_result.get("text"):
+        return sr_result
 
     return {
         "text": "",
         "language": preferred_language or "Auto-detect",
-        "error": "No GEMINI_API_KEY or OPENAI_API_KEY configured in .env for raw audio STT. Dictate directly with Wispr Flow into the text box or add an API key.",
+        "error": primary_error or sr_result.get("error") or (
+            "Audio transcription unavailable. Dictate directly with Wispr Flow into the text box."
+        ),
     }
 
 
