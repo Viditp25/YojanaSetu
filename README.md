@@ -2,7 +2,9 @@
 
 **YojanaSetu Voice** upgrades YojanaSetu into a voice-first, multilingual civic services assistant built for the **Scaler × Wispr Flow "India Runs on Voice" Hackathon (Civic Services Track)**.
 
-> **Built With Voice:** This voice-first upgrade was architected and built hands-free using **Wispr Flow** inside **Antigravity IDE**.
+> **Built With Voice:** This voice-first upgrade was architected and built hands-free using **Wispr Flow** inside **Antigravity IDE**.  
+> **Live App:** [yojanasetu.streamlit.app](https://yojanasetu.streamlit.app/)  
+> **Demo Video:** [Watch on YouTube](https://youtu.be/B5Uw_mPhRpk)
 
 Citizens can speak or dictate naturally—without typing in English—to discover the top 3 matching Indian central and state welfare schemes along with **Eligibility**, **Documents Needed**, and **Official Website** links, plus **Text-to-Speech (`gTTS`)** playback and a full **Analytics Dashboard**.
 
