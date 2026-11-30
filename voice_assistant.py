@@ -16,6 +16,7 @@ Provides:
 from __future__ import annotations
 
 import difflib
+import functools
 import io
 import json
 import os
@@ -27,7 +28,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(override=True)
 
 SUPPORTED_LANGUAGES: list[str] = [
     "Auto-detect",
@@ -447,8 +448,30 @@ KANNADA_ROMAN_MARKERS = {"nanage", "naanu", "raitha", "yojane", "beku", "heli", 
 BENGALI_ROMAN_MARKERS = {"amar", "ami", "chashi", "krishak", "chhatro", "prakalpa", "chai", "bolun", "bengal"}
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+GEMINI_TIMEOUT_MS = 15000
+
+
+def _get_gemini_model() -> str:
+    """Return configured Gemini model ID, defaulting to gemini-3.8-flash."""
+    return (os.getenv("GEMINI_MODEL") or "").strip() or DEFAULT_GEMINI_MODEL
+
+
+@functools.lru_cache(maxsize=4)
+def _get_gemini_client(api_key: str):
+    """Return a cached Gemini client configured with a 15-second HTTP timeout."""
+    from google import genai
+
+    return genai.Client(
+        api_key=api_key,
+        http_options={"timeout": GEMINI_TIMEOUT_MS, "retry_options": {"attempts": 1}},
+    )
+
+
 def _get_api_keys() -> tuple[str | None, str | None]:
     """Return configured (gemini_key, openai_key) from environment."""
+    load_dotenv(override=True)
     gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
     openai_key = os.getenv("OPENAI_API_KEY")
     if gemini_key and gemini_key.strip().startswith("your_"):
@@ -746,11 +769,10 @@ def _call_llm_json(prompt: str, provider: str) -> dict[str, Any] | None:
 
     if provider == "gemini" and gemini_key:
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=gemini_key)
-            model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            client = _get_gemini_client(gemini_key)
+            model_name = _get_gemini_model()
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
@@ -1388,11 +1410,10 @@ def transcribe_audio(
 
     if provider == "gemini" and gemini_key:
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=gemini_key)
-            model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            client = _get_gemini_client(gemini_key)
+            model_name = _get_gemini_model()
             prompt = (
                 f"Transcribe this spoken user query accurately in its original script/language. "
                 f"{lang_note} Return strict JSON: {{\"text\": \"...\", \"language\": \"...\"}}."
