@@ -450,7 +450,7 @@ BENGALI_ROMAN_MARKERS = {"amar", "ami", "chashi", "krishak", "chhatro", "prakalp
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-GEMINI_TIMEOUT_MS = 15000
+GEMINI_TIMEOUT_MS = 45000
 
 
 def _get_gemini_model() -> str:
@@ -460,12 +460,12 @@ def _get_gemini_model() -> str:
 
 @functools.lru_cache(maxsize=4)
 def _get_gemini_client(api_key: str):
-    """Return a cached Gemini client configured with a 15-second HTTP timeout."""
+    """Return a cached Gemini client configured with a 45-second HTTP timeout."""
     from google import genai
 
     return genai.Client(
         api_key=api_key,
-        http_options={"timeout": GEMINI_TIMEOUT_MS, "retry_options": {"attempts": 1}},
+        http_options={"timeout": GEMINI_TIMEOUT_MS, "retry_options": {"attempts": 2}},
     )
 
 
@@ -1391,6 +1391,54 @@ def query_schemes(
     }
 
 
+def _downsample_wav_16k_mono(audio_bytes: bytes, target_rate: int = 16000) -> bytes:
+    """Downsample WAV audio to 16kHz mono 16-bit PCM; return raw bytes on failure."""
+    try:
+        import wave
+        import numpy as np
+
+        with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            n_frames = wf.getnframes()
+            if n_channels == 1 and sampwidth == 2 and framerate <= target_rate:
+                return audio_bytes
+            frames = wf.readframes(n_frames)
+
+        if sampwidth == 1:
+            samples = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) * 256.0
+        elif sampwidth == 2:
+            samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+        elif sampwidth == 4:
+            samples = (np.frombuffer(frames, dtype=np.int32).astype(np.float32)) / 65536.0
+        else:
+            return audio_bytes
+
+        if n_channels > 1:
+            samples = samples.reshape(-1, n_channels).mean(axis=1)
+
+        if framerate > target_rate and len(samples) > 1:
+            target_len = max(1, int(round(len(samples) * target_rate / framerate)))
+            old_idx = np.linspace(0.0, len(samples) - 1, num=len(samples))
+            new_idx = np.linspace(0.0, len(samples) - 1, num=target_len)
+            samples = np.interp(new_idx, old_idx, samples)
+            out_rate = target_rate
+        else:
+            out_rate = framerate
+
+        pcm16 = np.clip(np.round(samples), -32768, 32767).astype(np.int16)
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(out_rate)
+            out_wf.writeframes(pcm16.tobytes())
+        return out_buf.getvalue()
+    except Exception:
+        return audio_bytes
+
+
 def transcribe_audio(
     audio_bytes: bytes,
     mime_type: str = "audio/wav",
@@ -1414,6 +1462,7 @@ def transcribe_audio(
 
             client = _get_gemini_client(gemini_key)
             model_name = _get_gemini_model()
+            compact_audio = _downsample_wav_16k_mono(audio_bytes) if "wav" in mime_type.lower() else audio_bytes
             prompt = (
                 f"Transcribe this spoken user query accurately in its original script/language. "
                 f"{lang_note} Return strict JSON: {{\"text\": \"...\", \"language\": \"...\"}}."
@@ -1421,7 +1470,7 @@ def transcribe_audio(
             response = client.models.generate_content(
                 model=model_name,
                 contents=[
-                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                    types.Part.from_bytes(data=compact_audio, mime_type=mime_type),
                     prompt,
                 ],
                 config=types.GenerateContentConfig(
