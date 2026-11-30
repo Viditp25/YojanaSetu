@@ -1463,7 +1463,7 @@ def _transcribe_with_speech_recognition(
         with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
             audio_data = recognizer.record(source)
 
-        locales = STT_LOCALE_MAP.get(preferred_language or "", ["hi-IN", "en-IN"])
+        locales = STT_LOCALE_MAP.get(preferred_language or "", ["en-IN", "hi-IN"])
         last_err: str | None = None
         for lang_code in locales:
             try:
@@ -1496,13 +1496,24 @@ def transcribe_audio(
     mime_type: str = "audio/wav",
     preferred_language: str | None = None,
 ) -> dict[str, Any]:
-    """Transcribe spoken audio bytes using Gemini/OpenAI with SpeechRecognition fallback."""
+    """Transcribe spoken audio bytes via SpeechRecognition first, with LLM fallback."""
     if not audio_bytes:
         return {"text": "", "language": preferred_language or "Auto-detect", "error": "Empty audio recording."}
 
+    compact_audio = _downsample_wav_16k_mono(audio_bytes) if "wav" in mime_type.lower() else audio_bytes
+
+    # 1. Fast SpeechRecognition pass first on 16kHz mono WAV so UI never stalls
+    if "wav" in mime_type.lower():
+        sr_result = _transcribe_with_speech_recognition(compact_audio, preferred_language)
+        if sr_result.get("text"):
+            return sr_result
+        sr_error = sr_result.get("error")
+    else:
+        sr_error = None
+
+    # 2. Fall back to Gemini / OpenAI only when SpeechRecognition fails or returns empty text
     provider = get_active_provider()
     gemini_key, openai_key = _get_api_keys()
-    compact_audio = _downsample_wav_16k_mono(audio_bytes) if "wav" in mime_type.lower() else audio_bytes
     lang_note = (
         f"The speaker is likely speaking in {preferred_language}."
         if preferred_language and preferred_language != "Auto-detect"
@@ -1581,15 +1592,10 @@ def transcribe_audio(
         except Exception as exc:
             primary_error = f"OpenAI Whisper failed: {exc}"
 
-    # Automatic SpeechRecognition fallback on 16kHz mono WAV
-    sr_result = _transcribe_with_speech_recognition(compact_audio, preferred_language)
-    if sr_result.get("text"):
-        return sr_result
-
     return {
         "text": "",
         "language": preferred_language or "Auto-detect",
-        "error": primary_error or sr_result.get("error") or (
+        "error": sr_error or primary_error or (
             "Audio transcription unavailable. Dictate directly with Wispr Flow into the text box."
         ),
     }

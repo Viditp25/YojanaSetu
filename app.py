@@ -123,6 +123,7 @@ def render_voice_assistant_tab() -> None:
                 if audio_hash != st.session_state["last_audio_hash"]:
                     st.session_state["last_audio_hash"] = audio_hash
                     with st.spinner("Transcribing regional voice..."):
+                        # Fast SpeechRecognition-first transcription with Gemini fallback
                         stt = transcribe_audio(
                             audio_bytes,
                             mime_type=audio_recording.type or "audio/wav",
