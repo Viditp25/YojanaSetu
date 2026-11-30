@@ -906,14 +906,30 @@ def _normalize_scheme_key(name: str, website: str) -> str:
     return cleaned or site
 
 
+def _build_need_terms(entities: dict[str, Any], query: str) -> list[str]:
+    """Collect core need, category, beneficiary, and query keywords (excluding state)."""
+    terms: list[str] = []
+    for c in entities.get("categories", []):
+        terms.append(c)
+    for b in entities.get("beneficiaries", []):
+        terms.append(b)
+    for concept in entities.get("matched_concepts", []):
+        for term in CONCEPT_KEYWORDS[concept]["terms"]:
+            if term.isascii() and len(term) >= 4:
+                terms.append(term)
+    for tok in re.findall(r"[A-Za-z]{3,}|[\u0900-\u0DFF]{2,}", query or ""):
+        terms.append(tok)
+    return list(dict.fromkeys(t for t in terms if t))[:16]
+
+
 def _fallback_sql_and_rank(
     db_path: str,
     schema_info: dict[str, Any],
     entities: dict[str, Any],
     query: str,
     top_k: int = 3,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Build a dynamic SQLite SELECT query and rank top-k distinct schemes."""
+) -> tuple[str, list[dict[str, Any]], bool]:
+    """Search need + state first, then relax state filter to All-India/Central schemes if < top_k."""
     table = schema_info["primary_table"]
     roles = schema_info["column_roles"]
     name_col = roles.get("scheme_name")
@@ -925,46 +941,73 @@ def _fallback_sql_and_rank(
     a_col = roles.get("answer")
     a_en_col = roles.get("answer_english")
 
-    search_terms: list[str] = []
-    if entities.get("state") and entities["state"] != "All India / Not specified":
-        search_terms.append(entities["state"])
-        if entities["state"] == "Madhya Pradesh":
-            search_terms.append("MP")
-        if entities["state"] == "Andhra Pradesh":
-            search_terms.append("Telangana")
-    for c in entities.get("categories", []):
-        search_terms.append(c)
-    for b in entities.get("beneficiaries", []):
-        search_terms.append(b)
-    for tok in re.findall(r"[A-Za-z]{3,}|[\u0900-\u0DFF]{2,}", query or ""):
-        search_terms.append(tok)
-    search_terms = list(dict.fromkeys(t for t in search_terms if t))[:12]
-
-    # Build a clean, dynamically-columned SQL SELECT query
     select_cols = [c for c in [name_col, cat_col, level_col, ben_col, web_col, q_en_col, a_col, a_en_col] if c]
     select_clause = ", ".join(f'"{c}"' for c in dict.fromkeys(select_cols))
-
     searchable_cols = [c for c in [name_col, cat_col, ben_col, q_en_col, a_col, a_en_col] if c]
-    where_parts: list[str] = []
-    params: list[str] = []
-    for term in search_terms[:8]:
+
+    need_terms = _build_need_terms(entities, query)
+    state = entities.get("state")
+    has_state = bool(state and state != "All India / Not specified")
+
+    need_parts: list[str] = []
+    need_params: list[str] = []
+    for term in need_terms[:10]:
         safe_like = f"%{term}%"
         or_cols = " OR ".join(f'LOWER(COALESCE("{c}", "")) LIKE LOWER(?)' for c in searchable_cols)
-        where_parts.append(f"({or_cols})")
-        params.extend([safe_like] * len(searchable_cols))
+        need_parts.append(f"({or_cols})")
+        need_params.extend([safe_like] * len(searchable_cols))
 
-    where_sql = f"WHERE {' OR '.join(where_parts)}" if where_parts else ""
-    sql = f'SELECT {select_clause} FROM "{table}" {where_sql} LIMIT 2500'
+    need_clause = f"({' OR '.join(need_parts)})" if need_parts else "1=1"
 
-    rows = execute_safe_select(db_path, sql, params)
-    if not rows:
-        # Broad fallback across all schemes if narrow filter matched 0
-        fallback_sql = f'SELECT {select_clause} FROM "{table}" LIMIT 3500'
-        rows = execute_safe_select(db_path, fallback_sql)
-        sql = fallback_sql
+    # Stage 1: Try matching BOTH core need AND state when a state was specified
+    state_relaxed = False
+    ranked: list[dict[str, Any]] = []
+    sql = ""
 
-    ranked = _score_and_deduplicate_rows(rows, roles, entities, query, top_k=top_k)
-    return sql, ranked
+    if has_state:
+        state_aliases = [state]
+        if state == "Madhya Pradesh":
+            state_aliases.append("(MP)")
+        elif state == "Andhra Pradesh":
+            state_aliases.append("Telangana")
+
+        state_parts: list[str] = []
+        state_params: list[str] = []
+        state_cols = [c for c in [name_col, q_en_col, a_en_col] if c]
+        for alias in state_aliases:
+            or_cols = " OR ".join(f'LOWER(COALESCE("{c}", "")) LIKE LOWER(?)' for c in state_cols)
+            state_parts.append(f"({or_cols})")
+            state_params.extend([f"%{alias}%"] * len(state_cols))
+        state_clause = f"({' OR '.join(state_parts)})"
+
+        sql_stage1 = f'SELECT {select_clause} FROM "{table}" WHERE {need_clause} AND {state_clause} LIMIT 1500'
+        stage1_rows = execute_safe_select(db_path, sql_stage1, need_params + state_params)
+        if stage1_rows:
+            ranked = _score_and_deduplicate_rows(stage1_rows, roles, entities, query, top_k=top_k)
+            sql = sql_stage1
+
+    # Stage 2: Relax state filter to All-India / Central schemes matching the need if < top_k
+    if len(ranked) < top_k:
+        if has_state:
+            state_relaxed = True
+        sql_stage2 = f'SELECT {select_clause} FROM "{table}" WHERE {need_clause} LIMIT 2500'
+        stage2_rows = execute_safe_select(db_path, sql_stage2, need_params)
+        if not stage2_rows:
+            sql_stage2 = f'SELECT {select_clause} FROM "{table}" LIMIT 3500'
+            stage2_rows = execute_safe_select(db_path, sql_stage2)
+        sql = sql_stage2
+        stage2_ranked = _score_and_deduplicate_rows(stage2_rows, roles, entities, query, top_k=top_k)
+
+        seen_keys = {_normalize_scheme_key(r["scheme_name"], r["official_website"]) for r in ranked}
+        for item in stage2_ranked:
+            k = _normalize_scheme_key(item["scheme_name"], item["official_website"])
+            if k not in seen_keys:
+                ranked.append(item)
+                seen_keys.add(k)
+            if len(ranked) >= top_k:
+                break
+
+    return sql, ranked[:top_k], state_relaxed
 
 
 def _score_and_deduplicate_rows(
@@ -1039,38 +1082,50 @@ def _score_and_deduplicate_rows(
             + [s[0].lower() for s in (entry["elig_snippets"] + entry["general_snippets"])[:4]]
         )
 
-        score = 0.0
-        # State match boost
+        # 1. Core need, category, beneficiary & keyword relevance FIRST
+        need_score = 0.0
+        for idx, cat in enumerate(cat_targets):
+            if cat == cat_l or cat in cat_l:
+                need_score += max(8.0 - idx * 1.5, 3.0)
+        for ben in ben_targets:
+            if ben in ben_l or any(w in ben_l for w in ben.split() if len(w) > 3):
+                need_score += 6.0
+
+        # Concept-specific keyword boost on scheme name & text
+        for concept in concepts:
+            for term in CONCEPT_KEYWORDS[concept]["terms"]:
+                if term.isascii() and len(term) >= 4 and term in sname_l:
+                    need_score += 9.0
+                elif term in combined_text:
+                    need_score += 2.0
+
+        # Direct query token matches & fuzzy similarity
+        for tok in query_tokens:
+            if tok in sname_l:
+                need_score += 7.0
+            elif tok in combined_text:
+                need_score += 2.5
+            elif difflib.get_close_matches(tok, sname_l.split(), n=1, cutoff=0.82):
+                need_score += 4.5
+
+        score = need_score
+
+        # 2. State match boost ONLY when scheme also aligns with need (or no specific need given)
         if has_state:
             state_l = state.lower()
             state_aliases = [state_l]
             if state == "Madhya Pradesh":
                 state_aliases.append("(mp)")
             if state_l in sname_l or any(al in sname_l for al in state_aliases):
-                score += 18.0
+                if need_score > 0 or not concepts:
+                    score += 8.0
             elif level_l == "state":
                 # Penalize mismatched state-only schemes when user specified a different state
                 score -= 10.0
-            elif level_l == "central":
+            elif level_l == "central" and need_score > 0:
                 score += 2.0
 
-        # Category & beneficiary alignment
-        for idx, cat in enumerate(cat_targets):
-            if cat == cat_l or cat in cat_l:
-                score += max(6.0 - idx * 1.2, 2.5)
-        for ben in ben_targets:
-            if ben in ben_l or any(w in ben_l for w in ben.split() if len(w) > 3):
-                score += 5.5
-
-        # Concept-specific keyword boost on scheme name & text
-        for concept in concepts:
-            for term in CONCEPT_KEYWORDS[concept]["terms"]:
-                if term.isascii() and len(term) >= 4 and term in sname_l:
-                    score += 7.0
-                elif term in combined_text:
-                    score += 1.5
-
-        # Age-aware relevance tuning (avoid child-only schemes for adults & vice versa)
+        # 3. Age-aware relevance tuning (avoid child-only schemes for adults & vice versa)
         age_val = entities.get("age")
         if isinstance(age_val, int):
             if age_val >= 20 and any(cw in ben_l for cw in ("girl child", "school children", "primary school")):
@@ -1079,15 +1134,6 @@ def _score_and_deduplicate_rows(
                 bw in combined_text for bw in ("mudra", "stand up", "loan", "entrepreneur", "vendor", "artisan", "startup")
             ):
                 score += 6.0
-
-        # Direct query token matches & fuzzy similarity
-        for tok in query_tokens:
-            if tok in sname_l:
-                score += 6.0
-            elif tok in combined_text:
-                score += 2.0
-            elif difflib.get_close_matches(tok, sname_l.split(), n=1, cutoff=0.82):
-                score += 4.0
 
         # Slight bonus for having dedicated eligibility/doc info
         if entry["elig_snippets"]:
@@ -1337,8 +1383,9 @@ def query_schemes(
                 except Exception:
                     ranked_candidates = []
 
+    state_relaxed = False
     if len(ranked_candidates) < top_k:
-        fallback_sql, fallback_ranked = _fallback_sql_and_rank(
+        fallback_sql, fallback_ranked, state_relaxed = _fallback_sql_and_rank(
             db_path, schema_info, entities, clean_query, top_k=top_k
         )
         if not ranked_candidates:
@@ -1353,6 +1400,13 @@ def query_schemes(
                     seen_keys.add(k)
                 if len(ranked_candidates) >= top_k:
                     break
+
+    fallback_note = None
+    if state_relaxed and entities.get("state") and entities["state"] != "All India / Not specified":
+        fallback_note = (
+            f"Showing matching All-India / Central schemes for your need "
+            f"(fewer than {top_k} {entities['state']}-specific schemes found in database)."
+        )
 
     enriched = _enrich_scheme_rows_from_db(db_path, schema_info, ranked_candidates[:top_k])
 
@@ -1384,6 +1438,7 @@ def query_schemes(
             "need": entities.get("need"),
         },
         "sql_query": sql_used,
+        "fallback_note": fallback_note,
         "labels": labels,
         "schemes": final_schemes,
         "formatted_reply": formatted_reply,

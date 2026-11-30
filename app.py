@@ -181,6 +181,8 @@ def render_voice_assistant_tab() -> None:
         schemes = result["schemes"]
 
         st.subheader(f"Top {len(schemes)} Matching Schemes ({result['language']})")
+        if result.get("fallback_note"):
+            st.caption(result["fallback_note"])
 
         with st.container(horizontal=True):
             st.metric("Language", result["language"], border=True)
