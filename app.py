@@ -75,7 +75,15 @@ def render_voice_assistant_tab() -> None:
         elif provider == "openai":
             st.badge("LLM: OpenAI + SQLite", icon=":material/auto_awesome:", color="green")
         else:
-            st.badge("Mode: Smart Offline SQLite Fallback", icon=":material/offline_bolt:", color="blue")
+            st.badge("Mode: Offline Fallback", icon=":material/offline_bolt:", color="blue")
+
+    if provider == "fallback":
+        st.info(
+            "API key not set — running in offline fallback mode. "
+            "Multilingual queries and Wispr Flow dictation against `schemes.db` work out of the box; "
+            "optionally set `GEMINI_API_KEY` or `OPENAI_API_KEY` for LLM SQL synthesis and mic audio transcription.",
+            icon=":material/info:",
+        )
 
     st.caption(
         "Supports Hindi, Marathi, Telugu, Tamil, Kannada, Bengali, Hinglish, and English. "

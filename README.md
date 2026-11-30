@@ -25,7 +25,19 @@ Citizens can speak or dictate naturally—without typing in English—to discove
 * **Voice & AI:** Wispr Flow-compatible dictation, Gemini (`google-genai`), OpenAI (`openai`), `gTTS`
 * **Analytics:** Pandas, Plotly
 
-## Quickstart
+## Run with Docker
+
+No `.env` file or API keys are required—the app boots immediately in offline fallback mode against `schemes.db`.
+
+```bash
+docker compose up --build
+```
+
+Then open **http://localhost:8501** in your browser.
+
+To optionally enable LLM NL-to-SQL synthesis and microphone audio transcription, export `GEMINI_API_KEY` or `OPENAI_API_KEY` in your shell before running `docker compose up --build`.
+
+## Quickstart (Local Python)
 
 1. **Install dependencies:**
    ```bash
