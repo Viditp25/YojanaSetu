@@ -1,6 +1,6 @@
 # YojanaSetu Voice — Multilingual Government Scheme Assistant & Analytics Platform
 
-**YojanaSetu Voice** upgrades YojanaSetu into a voice-first, multilingual civic services assistant built for the **Scaler × Wispr Flow "India Runs on Voice" Hackathon (Civic Services Track)**.
+**YojanaSetu Voice** upgrades YojanaSetu into a voice-first, multilingual civic services assistant.
 
 > **Built With Voice:** This voice-first upgrade was architected and built hands-free using **Wispr Flow**.  
 > **Live App:** [yojanasetu.streamlit.app](https://yojanasetu.streamlit.app/)  
